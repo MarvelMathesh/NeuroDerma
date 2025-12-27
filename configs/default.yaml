@@ -1,0 +1,90 @@
+# DermaGraph Default Configuration
+# =================================
+# Optimized for 6GB GPU with gradient checkpointing
+
+seed: 42
+device: cuda
+debug: false
+
+data:
+  data_dir: "./isic-2024-challenge"
+  train_hdf5: "train-image.hdf5"
+  train_csv: "train-metadata.csv"
+  test_hdf5: "test-image.hdf5"
+  test_csv: "test-metadata.csv"
+  img_size: 336
+  normalize_mean: [0.4815, 0.4578, 0.4082]
+  normalize_std: [0.2686, 0.2613, 0.2758]
+  num_workers: 4
+  prefetch_factor: 2
+  n_folds: 5
+  fold_seed: 42
+  pos_neg_ratio: 1.0
+  oversample_factor: 2
+
+backbone:
+  model_name: "eva02_small_patch14_336.mim_in22k_ft_in1k"
+  pretrained: true
+  use_lora: true
+  lora_rank: 16
+  lora_alpha: 32
+  lora_dropout: 0.1
+  lora_target_modules: ["qkv"]
+  pooling: "gem"
+  gem_p: 3.0
+  embed_dim: 384
+  use_multi_dropout: true
+  num_dropouts: 5
+  dropout_rate: 0.5
+
+graph:
+  node_dim: 512
+  hidden_dim: 256
+  spatial_k: 5
+  semantic_k: 5
+  use_heterogeneous: true
+  pos_encoding_dim: 64
+  pos_encoding_type: "fourier"
+  fourier_scales: 10
+  num_heads: 4
+  attention_dropout: 0.1
+  num_layers: 2
+  use_deviation_head: true
+  deviation_dim: 128
+
+concept:
+  num_concepts: 5
+  concept_names: ["asymmetry", "border", "color", "diameter", "ugliness"]
+  logic_type: "product_tnorm"
+  use_concept_supervision: false
+  concept_loss_weight: 0.1
+
+training:
+  learning_rate: 0.0001
+  weight_decay: 0.001
+  warmup_ratio: 0.05
+  max_epochs: 30
+  batch_size: 1
+  accumulation_steps: 4
+  scheduler: "cosine"
+  min_lr: 0.000001
+  loss_type: "pauc_dro"
+  focal_gamma: 2.0
+  pauc_margin: 1.0
+  pauc_gamma: 0.9
+  min_tpr: 0.80
+  use_amp: true
+  gradient_checkpointing: true
+  patience: 10
+  min_delta: 0.0001
+  log_every_n_steps: 50
+  val_check_interval: 0.5
+  save_top_k: 3
+  checkpoint_dir: "./checkpoints"
+
+ensemble:
+  use_lightgbm: true
+  use_catboost: true
+  use_xgboost: true
+  ensemble_method: "rank_average"
+  weight_tuning_trials: 100
