@@ -1,15 +1,18 @@
-"""DermaGraph models module."""
+"""NeuroDerma models module."""
 
 from dermagraph.models.backbone import DermaBackbone, GeM
-from dermagraph.models.graph_attention import UglyDucklingAttention, GraphEncoder
-from dermagraph.models.concept_head import ConceptBottleneck
-from dermagraph.models.dermagraph import DermaGraph
+from dermagraph.models.abmil import ABMILAggregator, GatedAttention
+from dermagraph.models.transmil import TransMILAggregator
+from dermagraph.models.clam import CLAMAggregator
+from dermagraph.models.neuroderma import NeuroDerma, NeuroDermaConfig
 
 __all__ = [
     "DermaBackbone",
     "GeM",
-    "UglyDucklingAttention",
-    "GraphEncoder",
-    "ConceptBottleneck",
-    "DermaGraph",
+    "ABMILAggregator",
+    "GatedAttention",
+    "TransMILAggregator",
+    "CLAMAggregator",
+    "NeuroDerma",
+    "NeuroDermaConfig",
 ]
