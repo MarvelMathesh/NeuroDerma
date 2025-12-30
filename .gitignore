@@ -42,6 +42,7 @@ env/
 *.h5
 *.csv
 *.parquet
+isic-2024-challenge/
 
 # Model checkpoints
 checkpoints/

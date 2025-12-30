@@ -1,90 +1,216 @@
-# DermaGraph Default Configuration
-# =================================
-# Optimized for 6GB GPU with gradient checkpointing
+# =============================================================================
+# DermaGraph Production Configuration
+# =============================================================================
+# Standard configuration for full GPU utilization (12-24GB VRAM)
+# For constrained GPUs (6-8GB), reduce batch_size and num_workers
+#
+# Key changes from previous config:
+# - Higher batch_size (4 vs 1) for better GPU utilization
+# - Deeper GNN (3 layers vs 2, 8 heads vs 4)
+# - More epochs with proper early stopping
+# - Tuned hyperparameters based on medical imaging best practices
+# =============================================================================
 
 seed: 42
 device: cuda
 debug: false
 
+# =============================================================================
+# DATA PIPELINE
+# =============================================================================
 data:
   data_dir: "./isic-2024-challenge"
   train_hdf5: "train-image.hdf5"
   train_csv: "train-metadata.csv"
   test_hdf5: "test-image.hdf5"
   test_csv: "test-metadata.csv"
+  
+  # Image preprocessing
   img_size: 336
   normalize_mean: [0.4815, 0.4578, 0.4082]
   normalize_std: [0.2686, 0.2613, 0.2758]
-  num_workers: 4
-  prefetch_factor: 2
+  
+  # DataLoader (optimized for throughput)
+  num_workers: 8          # Increased for faster data loading
+  prefetch_factor: 4      # More prefetching
+  
+  # Cross-validation
   n_folds: 5
   fold_seed: 42
+  
+  # Class balancing (CRITICAL: ~393:1 class imbalance)
   pos_neg_ratio: 1.0
-  oversample_factor: 2
+  oversample_factor: 8    # Positive patients seen 8x per epoch
 
+# =============================================================================
+# VISUAL BACKBONE (EVA02-Small + LoRA)
+# =============================================================================
 backbone:
   model_name: "eva02_small_patch14_336.mim_in22k_ft_in1k"
   pretrained: true
+  
+  # LoRA adaptation
   use_lora: true
   lora_rank: 16
   lora_alpha: 32
   lora_dropout: 0.1
-  lora_target_modules: ["qkv"]
+  lora_target_modules: ["qkv", "proj"]  # Added proj layer
+  
+  # GeM pooling
   pooling: "gem"
   gem_p: 3.0
   embed_dim: 384
+  
+  # Multi-dropout ensemble
   use_multi_dropout: true
   num_dropouts: 5
-  dropout_rate: 0.5
+  dropout_rate: 0.3       # Reduced for stability
 
+# =============================================================================
+# GRAPH NEURAL NETWORK (UDAM)
+# =============================================================================
 graph:
   node_dim: 512
   hidden_dim: 256
-  spatial_k: 5
-  semantic_k: 5
+  
+  # Graph construction
+  spatial_k: 8            # More neighbors for denser graphs
+  semantic_k: 8
   use_heterogeneous: true
+  
+  # Positional encoding
   pos_encoding_dim: 64
   pos_encoding_type: "fourier"
   fourier_scales: 10
-  num_heads: 4
+  learnable_scales: true
+  
+  # GATv2 attention
+  num_heads: 8            # Increased from 4
   attention_dropout: 0.1
-  num_layers: 2
+  num_layers: 3           # Deeper network
+  
+  # Edge dropout regularization
+  edge_dropout: 0.15
+  
+  # Deviation head (Ugly Duckling)
   use_deviation_head: true
   deviation_dim: 128
+  use_hierarchical_pooling: true
+  
+  # MC-Dropout for uncertainty
+  mc_dropout_samples: 0   # Set >0 for inference uncertainty
 
+# =============================================================================
+# CONCEPT BOTTLENECK (Neuro-Symbolic)
+# =============================================================================
 concept:
   num_concepts: 5
   concept_names: ["asymmetry", "border", "color", "diameter", "ugliness"]
+  
+  # Fuzzy logic layer
   logic_type: "product_tnorm"
+  pure_concept_mode: true
+  
+  # Supervision
   use_concept_supervision: false
   concept_loss_weight: 0.1
+  
+  # Regularization
+  diversity_weight: 0.05
+  orthogonality_weight: 0.02
+  use_patient_context: true
+  
+  # Temperature scheduling
+  init_temperature: 1.5
+  min_temperature: 0.5
+  max_temperature: 3.0
+  temperature_schedule: "cosine"
+  temperature_warmup_ratio: 0.1
 
+# =============================================================================
+# SELF-SUPERVISED PRE-TRAINING
+# =============================================================================
+ssl:
+  use_ssl_pretraining: false
+  ssl_epochs: 50
+  ssl_lr: 0.0003
+  
+  # Loss weights
+  contrastive_weight: 1.0
+  cross_patient_weight: 0.5
+  deviation_weight: 0.3
+  reconstruction_weight: 0.2
+  
+  # Augmentation
+  node_drop_prob: 0.1
+  edge_drop_prob: 0.2
+  feature_mask_prob: 0.15
+  feature_noise_std: 0.05
+  
+  # Contrastive settings
+  temperature: 0.07
+  mask_prob: 0.15
+  
+  # Memory bank
+  memory_size: 8192
+  momentum: 0.999
+  use_hard_negatives: true
+  hard_negative_ratio: 0.3
+  temperature_schedule: "cosine"
+
+# =============================================================================
+# TRAINING
+# =============================================================================
 training:
+  # Optimization
   learning_rate: 0.0001
-  weight_decay: 0.001
-  warmup_ratio: 0.05
-  max_epochs: 30
-  batch_size: 1
-  accumulation_steps: 4
+  weight_decay: 0.01
+  warmup_ratio: 0.1
+  max_epochs: 50
+  
+  # Batching (KEY for GPU utilization)
+  batch_size: 4           # Multiple patients per batch
+  accumulation_steps: 4   # Effective batch = 16
+  
+  # Scheduler
   scheduler: "cosine"
-  min_lr: 0.000001
-  loss_type: "pauc_dro"
+  min_lr: 0.0000001
+  
+  # Loss function
+  loss_type: "combined"
+  pauc_weight: 0.4
+  focal_weight: 0.6
   focal_gamma: 2.0
   pauc_margin: 1.0
   pauc_gamma: 0.9
   min_tpr: 0.80
+  label_smoothing: 0.02
+  
+  # Memory optimization
   use_amp: true
   gradient_checkpointing: true
+  
+  # Stochastic Weight Averaging
+  use_swa: true
+  swa_start_epoch: 35
+  swa_lr: 0.00001
+  
+  # Early stopping
   patience: 10
   min_delta: 0.0001
-  log_every_n_steps: 50
-  val_check_interval: 0.5
+  
+  # Logging
+  log_every_n_steps: 20
+  val_check_interval: 1.0
   save_top_k: 3
   checkpoint_dir: "./checkpoints"
 
+# =============================================================================
+# GBDT ENSEMBLE
+# =============================================================================
 ensemble:
   use_lightgbm: true
   use_catboost: true
   use_xgboost: true
   ensemble_method: "rank_average"
-  weight_tuning_trials: 100
+  weight_tuning_trials: 200

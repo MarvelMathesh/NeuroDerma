@@ -5,6 +5,11 @@ Cached Feature Dataset
 Dataset that loads pre-computed backbone features instead of images.
 This enables 10-20x faster training by skipping the backbone forward pass.
 
+Research-grade optimizations:
+- Pre-computed edge indices for graph construction (NEW)
+- In-memory feature caching
+- Balanced patient sampling
+
 Usage:
     1. First run: python scripts/extract_features.py --data_dir <data_directory>
     2. Then train: python scripts/train.py --data_dir <data_directory>
@@ -28,6 +33,8 @@ class CachedFeatureDataset(Dataset):
     Dataset that loads pre-computed backbone features instead of images.
     
     This is 10-20x faster than loading images and running backbone forward pass.
+    
+    NEW: Also caches graph edge indices to avoid runtime computation.
     """
     
     def __init__(
@@ -38,6 +45,7 @@ class CachedFeatureDataset(Dataset):
         is_train: bool = True,
         max_lesions_per_patient: int = 100,
         cache_in_memory: bool = True,
+        cache_edges: bool = True,  # NEW: Pre-compute and cache edge indices
     ):
         """
         Args:
@@ -47,11 +55,14 @@ class CachedFeatureDataset(Dataset):
             is_train: Training mode flag
             max_lesions_per_patient: Limit lesions per patient
             cache_in_memory: Load all features into RAM for faster access
+            cache_edges: Pre-compute and cache graph edge indices
         """
         self.features_path = features_hdf5_path
         self._features_file = None
         self._features_cache = None
         self.cache_in_memory = cache_in_memory
+        self.cache_edges = cache_edges
+        self._edge_cache = {}  # NEW: Cache for pre-computed edges
         self.config = config
         self.is_train = is_train
         self.max_lesions = max_lesions_per_patient
@@ -76,6 +87,37 @@ class CachedFeatureDataset(Dataset):
         # Balanced sampling for training
         if is_train:
             self._setup_balanced_sampling()
+        
+        # Pre-compute edge indices for all patients (NEW)
+        if cache_edges:
+            self._precompute_edges()
+    
+    def _precompute_edges(self):
+        """Pre-compute graph edge indices for all patients."""
+        print(f"[Cached Dataset] Pre-computing graph edges...")
+        
+        for patient_id in self.patient_ids:
+            patient_indices = list(self.patient_groups[patient_id])
+            patient_data = self.metadata_df.iloc[patient_indices]
+            
+            # Extract positions and metadata
+            positions = torch.tensor(
+                patient_data[["tbp_lv_x", "tbp_lv_y", "tbp_lv_z"]].values.astype(np.float32),
+                dtype=torch.float32
+            )
+            positions = torch.nan_to_num(positions, nan=0.0, posinf=0.0, neginf=0.0)
+            
+            metadata = torch.tensor(
+                patient_data[self.feature_cols].values.astype(np.float32),
+                dtype=torch.float32
+            )
+            metadata = torch.nan_to_num(metadata, nan=0.0, posinf=0.0, neginf=0.0)
+            
+            # Build and cache edges
+            edge_index = self.graph_builder.build_edges(positions, metadata)
+            self._edge_cache[patient_id] = edge_index
+        
+        print(f"[Cached Dataset] Pre-computed edges for {len(self._edge_cache)} patients")
     
     def _setup_balanced_sampling(self):
         """Setup balanced patient sampling based on positive lesion count."""
@@ -129,6 +171,17 @@ class CachedFeatureDataset(Dataset):
         else:
             return self.features_file[isic_id][()]
     
+    def get_edges(self, patient_id: str, positions: torch.Tensor, metadata: torch.Tensor) -> torch.Tensor:
+        """Get edge indices, from cache or compute."""
+        if self.cache_edges and patient_id in self._edge_cache:
+            cached = self._edge_cache[patient_id]
+            # Validate cached edges still match node count
+            if cached.max() < positions.size(0):
+                return cached
+        
+        # Fallback: compute edges (handles subsampled patients)
+        return self.graph_builder.build_edges(positions, metadata)
+    
     def __len__(self) -> int:
         if self.is_train and hasattr(self, 'sampled_patients'):
             return len(self.sampled_patients)
@@ -146,6 +199,7 @@ class CachedFeatureDataset(Dataset):
         
         # Limit lesions per patient
         num_lesions = len(patient_indices)
+        subsampled = False
         if num_lesions > self.max_lesions:
             pos_mask = patient_data["target"].values == 1
             pos_indices = [patient_indices[i] for i, p in enumerate(pos_mask) if p]
@@ -158,6 +212,7 @@ class CachedFeatureDataset(Dataset):
             
             patient_indices = pos_indices + neg_indices
             patient_data = self.metadata_df.iloc[patient_indices]
+            subsampled = True
         
         # Load pre-computed features (FAST with in-memory cache!)
         features = []
@@ -184,8 +239,12 @@ class CachedFeatureDataset(Dataset):
         )
         positions = torch.nan_to_num(positions, nan=0.0, posinf=0.0, neginf=0.0)
         
-        # Build graph edges
-        edge_index = self.graph_builder.build_edges(positions, metadata)
+        # Get graph edges (from cache or compute)
+        if subsampled:
+            # Recompute edges for subsampled patients
+            edge_index = self.graph_builder.build_edges(positions, metadata)
+        else:
+            edge_index = self.get_edges(patient_id, positions, metadata)
         
         # Targets
         targets = torch.tensor(

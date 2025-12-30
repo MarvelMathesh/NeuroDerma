@@ -1,5 +1,9 @@
 """DermaGraph losses module."""
 
-from dermagraph.losses.pauc_dro import pAUCDROLoss, FocalLoss, CombinedLoss
+from dermagraph.losses.pauc_dro import (
+    StablepAUCDROLoss,
+    StableFocalLoss,
+    ResearchCombinedLoss,
+)
 
-__all__ = ["pAUCDROLoss", "FocalLoss", "CombinedLoss"]
+__all__ = ["StablepAUCDROLoss", "StableFocalLoss", "ResearchCombinedLoss"]

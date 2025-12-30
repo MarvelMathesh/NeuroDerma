@@ -1,15 +1,24 @@
 """
-DermaGraph Configuration
-========================
+DermaGraph Configuration - Research Grade
+==========================================
 
 Dataclass-based configuration for all model, training, and data parameters.
 Supports YAML loading and command-line overrides.
+
+Research-grade additions:
+- SSL pre-training config
+- Edge dropout parameters
+- Uncertainty quantification config
+- AMP now enabled (with stable loss)
 """
 
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
 from pathlib import Path
-import yaml
+try:
+    import yaml
+except ImportError:
+    yaml = None
 
 
 @dataclass
@@ -37,8 +46,8 @@ class DataConfig:
     fold_seed: int = 42
     
     # Sampling
-    pos_neg_ratio: float = 1.0  # 1:1 balanced
-    oversample_factor: int = 10  # Aggressive oversampling for 1:1000 imbalance
+    pos_neg_ratio: float = 1.0
+    oversample_factor: int = 10
 
 
 @dataclass
@@ -57,7 +66,7 @@ class BackboneConfig:
     lora_target_modules: List[str] = field(default_factory=lambda: ["qkv"])
     
     # Pooling
-    pooling: str = "gem"  # "avg", "gem", "max"
+    pooling: str = "gem"
     gem_p: float = 3.0
     
     # Output
@@ -74,27 +83,37 @@ class GraphConfig:
     """Graph construction and attention configuration."""
     
     # Node features
-    node_dim: int = 512  # Fused visual + metadata
+    node_dim: int = 512
     hidden_dim: int = 256
     
     # Graph construction
-    spatial_k: int = 5  # k-NN in 3D space
-    semantic_k: int = 5  # k-NN in feature space
+    spatial_k: int = 5
+    semantic_k: int = 5
     use_heterogeneous: bool = True
     
     # Positional encoding
     pos_encoding_dim: int = 64
-    pos_encoding_type: str = "fourier"  # "fourier", "learnable"
+    pos_encoding_type: str = "fourier"
     fourier_scales: int = 10
+    learnable_scales: bool = True
     
     # Attention mechanism (UDAM)
     num_heads: int = 4
     attention_dropout: float = 0.1
     num_layers: int = 2
     
+    # Edge dropout (NEW - for robustness)
+    edge_dropout: float = 0.1
+    
     # Contrastive deviation
     use_deviation_head: bool = True
     deviation_dim: int = 128
+    
+    # Hierarchical pooling (for patient-level embedding)
+    use_hierarchical_pooling: bool = True
+    
+    # MC-Dropout for uncertainty estimation (NEW)
+    mc_dropout_samples: int = 0  # 0 = disabled, >0 = MC-Dropout samples
 
 
 @dataclass
@@ -102,17 +121,69 @@ class ConceptConfig:
     """Neuro-symbolic concept bottleneck configuration."""
     
     # Concept dimensions
-    num_concepts: int = 5  # Asymmetry, Border, Color, Diameter, Ugliness
+    num_concepts: int = 5
     concept_names: List[str] = field(
         default_factory=lambda: ["asymmetry", "border", "color", "diameter", "ugliness"]
     )
     
     # Logic layer
-    logic_type: str = "product_tnorm"  # "product_tnorm", "godel_tnorm", "mlp"
+    logic_type: str = "product_tnorm"  # "product_tnorm", "godel_tnorm", "lukasiewicz"
+    
+    # Pure concept mode (no MLP bypass)
+    pure_concept_mode: bool = True
     
     # Supervision (optional concept labels)
     use_concept_supervision: bool = False
     concept_loss_weight: float = 0.1
+    
+    # Concept regularization
+    diversity_weight: float = 0.05
+    orthogonality_weight: float = 0.01  # NEW: Concept encoder orthogonality
+    
+    # Patient context conditioning (NEW)
+    use_patient_context: bool = True
+    
+    # Temperature scheduling (for calibration)
+    init_temperature: float = 1.0
+    min_temperature: float = 0.1
+    max_temperature: float = 5.0
+    temperature_schedule: str = "warmup"  # "learnable", "warmup", "cosine", "adaptive"
+    temperature_warmup_ratio: float = 0.1  # Fraction of epochs for warmup
+
+
+@dataclass
+class SSLConfig:
+    """Self-supervised pre-training configuration (ENHANCED)."""
+    
+    # Enable SSL pre-training
+    use_ssl_pretraining: bool = False
+    ssl_epochs: int = 50
+    ssl_lr: float = 1e-4
+    
+    # Loss weights
+    contrastive_weight: float = 1.0
+    cross_patient_weight: float = 0.5  # NEW: cross-patient contrastive weight
+    deviation_weight: float = 0.5
+    reconstruction_weight: float = 0.5
+    
+    # Augmentation
+    node_drop_prob: float = 0.1
+    edge_drop_prob: float = 0.2
+    feature_mask_prob: float = 0.1
+    feature_noise_std: float = 0.05
+    
+    # Contrastive learning
+    temperature: float = 0.1
+    mask_prob: float = 0.15
+    
+    # Memory bank for cross-patient contrast (NEW)
+    memory_size: int = 4096
+    momentum: float = 0.999
+    use_hard_negatives: bool = True
+    hard_negative_ratio: float = 0.3
+    
+    # Temperature annealing (NEW)
+    temperature_schedule: str = "cosine"  # "constant", "linear", "cosine"
 
 
 @dataclass
@@ -120,35 +191,43 @@ class TrainingConfig:
     """Training loop configuration."""
     
     # Optimization
-    learning_rate: float = 3e-5  # Reduced from 1e-4 for pretrained models
+    learning_rate: float = 3e-5
     weight_decay: float = 1e-3
     warmup_ratio: float = 0.05
     max_epochs: int = 30
-    batch_size: int = 1  # Patients per batch (each has N lesions)
-    accumulation_steps: int = 8  # Effective batch = 8 patients (more stable)
+    batch_size: int = 1
+    accumulation_steps: int = 8
     
     # Scheduler
-    scheduler: str = "cosine"  # "cosine", "onecycle", "reduce_on_plateau"
+    scheduler: str = "cosine"
     min_lr: float = 1e-6
     
     # Loss function
-    loss_type: str = "pauc_dro"  # "bce", "focal", "pauc_dro"
+    loss_type: str = "combined"
+    pauc_weight: float = 0.3
+    focal_weight: float = 0.7
     focal_gamma: float = 2.0
     pauc_margin: float = 1.0
     pauc_gamma: float = 0.9
     min_tpr: float = 0.80
+    label_smoothing: float = 0.01
     
-    # Mixed precision and memory optimization
-    use_amp: bool = False  # Disabled - causes NaN gradients with pAUC loss
+    # Mixed precision (NOW ENABLED - stable loss implementation)
+    use_amp: bool = True
     gradient_checkpointing: bool = True
     
+    # Stochastic Weight Averaging (NEW - for calibration)
+    use_swa: bool = True
+    swa_start_epoch: Optional[int] = None  # Default: 75% through training
+    swa_lr: Optional[float] = None  # Default: 10% of learning_rate
+    
     # Early stopping
-    patience: int = 5  # Reduced from 10 to prevent overfitting (Fold 2 issue)
+    patience: int = 5
     min_delta: float = 0.0001
     
     # Logging
     log_every_n_steps: int = 50
-    val_check_interval: float = 0.5  # Validate 2x per epoch
+    val_check_interval: float = 0.5
     
     # Checkpointing
     save_top_k: int = 3
@@ -206,7 +285,7 @@ class EnsembleConfig:
     })
     
     # Ensemble strategy
-    ensemble_method: str = "rank_average"  # "rank_average", "weighted", "stacking"
+    ensemble_method: str = "rank_average"
     weight_tuning_trials: int = 100
 
 
@@ -219,6 +298,7 @@ class DermaGraphConfig:
     backbone: BackboneConfig = field(default_factory=BackboneConfig)
     graph: GraphConfig = field(default_factory=GraphConfig)
     concept: ConceptConfig = field(default_factory=ConceptConfig)
+    ssl: SSLConfig = field(default_factory=SSLConfig)
     training: TrainingConfig = field(default_factory=TrainingConfig)
     ensemble: EnsembleConfig = field(default_factory=EnsembleConfig)
     
@@ -241,6 +321,7 @@ class DermaGraphConfig:
         backbone = BackboneConfig(**config_dict.get("backbone", {}))
         graph = GraphConfig(**config_dict.get("graph", {}))
         concept = ConceptConfig(**config_dict.get("concept", {}))
+        ssl = SSLConfig(**config_dict.get("ssl", {}))
         training = TrainingConfig(**config_dict.get("training", {}))
         ensemble = EnsembleConfig(**config_dict.get("ensemble", {}))
         
@@ -249,6 +330,7 @@ class DermaGraphConfig:
             backbone=backbone,
             graph=graph,
             concept=concept,
+            ssl=ssl,
             training=training,
             ensemble=ensemble,
             seed=config_dict.get("seed", 42),

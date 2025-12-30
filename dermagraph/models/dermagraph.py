@@ -1,9 +1,18 @@
 """
-DermaGraph: Full Model Architecture
-====================================
+DermaGraph: Research-Grade Model Architecture
+==============================================
 
 Combines visual backbone, graph encoder, and concept bottleneck
 into a unified end-to-end model for skin lesion analysis.
+
+Research-grade features:
+- Pure concept bottleneck (no MLP bypass)
+- Edge dropout for robustness
+- Hierarchical patient pooling with embedding conditioning (NEW)
+- Learnable temperature scheduling
+- Orthogonality regularization for concepts (NEW)
+- MC-Dropout uncertainty estimation (NEW)
+- Gradient checkpointing support (NEW)
 """
 
 import torch
@@ -13,22 +22,26 @@ from typing import Dict, List, Optional, Tuple, Any
 from dermagraph.config.config import DermaGraphConfig
 from dermagraph.models.backbone import DermaBackbone
 from dermagraph.models.graph_attention import GraphEncoder
-from dermagraph.models.concept_head import ConceptBottleneck, SimpleClassificationHead
+from dermagraph.models.concept_head import PureConceptBottleneck
 
 
 class DermaGraph(nn.Module):
     """
     DermaGraph: Hierarchical Multi-Instance Graph Learning for Skin Lesion Analysis.
     
-    Architecture:
+    Research-Grade Architecture:
     1. Visual Backbone (EVA02 + LoRA): Extracts lesion features
-    2. Graph Encoder (UDAM): Models patient context via graph attention
-    3. Concept Bottleneck: Provides interpretable predictions
+    2. Graph Encoder (UDAM + DropEdge): Models patient context via graph attention
+    3. Pure Concept Bottleneck: Provides fully interpretable predictions
     
     Key innovations:
     - Patient-level graph construction with spatial & semantic edges
     - Ugly Duckling Attention for outlier detection
     - Neuro-symbolic reasoning through clinical concepts
+    - DropEdge augmentation for robustness
+    - Hierarchical pooling for patient representation
+    - Patient embedding conditioning in concept head (NEW)
+    - Orthogonality loss for concept decorrelation (NEW)
     """
     
     def __init__(self, config: DermaGraphConfig, metadata_dim: int = 155):
@@ -54,17 +67,10 @@ class DermaGraph(nn.Module):
             gradient_checkpointing=config.training.gradient_checkpointing,
         )
         
-        # Metadata projection
-        self.metadata_proj = nn.Sequential(
-            nn.Linear(metadata_dim, config.graph.hidden_dim),
-            nn.ReLU(),
-            nn.Dropout(0.1),
-        )
-        
-        # Graph encoder
+        # Graph encoder with edge dropout and gradient checkpointing
         self.graph_encoder = GraphEncoder(
             visual_dim=config.backbone.embed_dim,
-            metadata_dim=config.graph.hidden_dim,
+            raw_metadata_dim=metadata_dim,
             pos_dim=3,
             pos_embed_dim=config.graph.pos_encoding_dim,
             hidden_dim=config.graph.hidden_dim,
@@ -72,25 +78,28 @@ class DermaGraph(nn.Module):
             num_heads=config.graph.num_heads,
             num_layers=config.graph.num_layers,
             dropout=config.graph.attention_dropout,
+            edge_dropout=config.graph.edge_dropout,
+            use_gradient_checkpointing=config.training.gradient_checkpointing,
+            mc_dropout_samples=getattr(config.graph, 'mc_dropout_samples', 0),
         )
         
-        # Concept bottleneck head
-        self.concept_head = ConceptBottleneck(
+        # Pure concept bottleneck head with patient conditioning
+        self.concept_head = PureConceptBottleneck(
             in_dim=config.graph.deviation_dim,
             deviation_dim=config.graph.deviation_dim,
             hidden_dim=64,
             logic_type=config.concept.logic_type,
-            use_concept_supervision=config.concept.use_concept_supervision,
+            dropout=0.1,
+            use_residual_concepts=True,
+            init_temperature=config.concept.init_temperature,
+            min_temperature=config.concept.min_temperature,
+            max_temperature=config.concept.max_temperature,
+            temperature_schedule=config.concept.temperature_schedule,
+            use_patient_context=True,  # NEW: Enable patient embedding conditioning
+            patient_dim=config.graph.hidden_dim,  # Use graph hidden_dim
+            concept_names=getattr(config.concept, 'concept_names', None),
         )
-        
-        # Alternative simple head for ablation
-        self.simple_head = SimpleClassificationHead(
-            in_dim=config.graph.deviation_dim * 2,
-            hidden_dim=128,
-        )
-        
-        # Mode flag
-        self.use_concept_bottleneck = True
+        self.use_concept_bottleneck = config.concept.pure_concept_mode
     
     def forward(
         self,
@@ -98,6 +107,8 @@ class DermaGraph(nn.Module):
         metadata: torch.Tensor,
         positions: torch.Tensor,
         edge_index: torch.Tensor,
+        concept_interventions: Optional[Dict[str, torch.Tensor]] = None,
+        return_orthogonality_loss: bool = False,
     ) -> Dict[str, torch.Tensor]:
         """
         Forward pass for a single patient graph.
@@ -107,6 +118,8 @@ class DermaGraph(nn.Module):
             metadata: (N, D_meta) processed metadata features
             positions: (N, 3) 3D TBP coordinates
             edge_index: (2, E) graph edges
+            concept_interventions: Optional dict to override concept values
+            return_orthogonality_loss: Return concept orthogonality loss
             
         Returns:
             Dictionary containing:
@@ -114,59 +127,70 @@ class DermaGraph(nn.Module):
             - concepts: Dictionary of concept activations
             - embeddings: (N, D) node embeddings
             - deviation: (N, D) deviation vectors
+            - patient_embedding: (D,) patient-level representation
+            - (optional) orthogonality_loss: Concept decorrelation loss
         """
         # Extract visual features
-        visual_features = self.backbone(images)  # (N, embed_dim)
+        visual_features = self.backbone(images)
         
-        # Project metadata
-        meta_features = self.metadata_proj(metadata)  # (N, hidden_dim)
-        
-        # Graph encoding with UDAM
-        node_embeddings, deviation = self.graph_encoder(
+        # Graph encoding with UDAM - get FULL outputs including patient embedding
+        graph_outputs = self.graph_encoder(
             visual_features=visual_features,
-            metadata=meta_features,
+            raw_metadata=metadata,
             positions=positions,
             edge_index=edge_index,
+            return_full_outputs=True,
         )
         
-        # Prediction head
-        if self.use_concept_bottleneck:
-            predictions, concepts = self.concept_head(node_embeddings, deviation)
-        else:
-            combined = torch.cat([node_embeddings, deviation], dim=-1)
-            predictions = self.simple_head(combined)
-            concepts = {}
+        node_embeddings = graph_outputs["node_embeddings"]
+        deviation = graph_outputs["deviation"]
+        patient_embedding = graph_outputs.get("patient_embedding_raw")  # Raw for conditioning
         
-        return {
+        # Pure concept bottleneck prediction with patient conditioning
+        if return_orthogonality_loss:
+            predictions, concepts, ortho_loss = self.concept_head(
+                node_embeddings, deviation, concept_interventions,
+                patient_embedding=patient_embedding,
+                return_orthogonality_loss=True,
+            )
+        else:
+            predictions, concepts = self.concept_head(
+                node_embeddings, deviation, concept_interventions,
+                patient_embedding=patient_embedding,
+            )
+            ortho_loss = None
+        
+        result = {
             "predictions": predictions,
             "concepts": concepts,
             "embeddings": node_embeddings,
             "deviation": deviation,
+            "patient_embedding": graph_outputs.get("patient_embedding"),
+            "node_importance": graph_outputs.get("node_importance"),
         }
+        
+        if ortho_loss is not None:
+            result["orthogonality_loss"] = ortho_loss
+        
+        return result
     
     def forward_batch(
         self,
         batch: Dict[str, Any],
         device: torch.device,
+        return_orthogonality_loss: bool = False,
     ) -> Dict[str, torch.Tensor]:
         """
         Forward pass for batched patient data.
         
         Since patients have variable numbers of lesions, we process
         each patient individually and aggregate results.
-        
-        Args:
-            batch: Dictionary from patient_collate_fn
-            device: Target device
-            
-        Returns:
-            Aggregated outputs for all patients
         """
         all_predictions = []
         all_targets = []
-        all_concepts = {name: [] for name in ConceptBottleneck.CONCEPT_NAMES}
+        all_concepts = {name: [] for name in PureConceptBottleneck.CONCEPT_NAMES}
+        all_ortho_losses = []
         
-        # Process each patient
         for i in range(len(batch["images"])):
             images = batch["images"][i].to(device)
             metadata = batch["metadata"][i].to(device)
@@ -174,17 +198,20 @@ class DermaGraph(nn.Module):
             edge_index = batch["edge_index"][i].to(device)
             targets = batch["targets"][i].to(device)
             
-            # Forward pass
-            outputs = self.forward(images, metadata, positions, edge_index)
+            outputs = self.forward(
+                images, metadata, positions, edge_index,
+                return_orthogonality_loss=return_orthogonality_loss,
+            )
             
             all_predictions.append(outputs["predictions"])
             all_targets.append(targets)
             
-            # Collect concepts
             for name, value in outputs["concepts"].items():
                 all_concepts[name].append(value)
+            
+            if return_orthogonality_loss and "orthogonality_loss" in outputs:
+                all_ortho_losses.append(outputs["orthogonality_loss"])
         
-        # Concatenate all results
         predictions = torch.cat(all_predictions)
         targets = torch.cat(all_targets)
         
@@ -193,11 +220,16 @@ class DermaGraph(nn.Module):
             if values:
                 concepts[name] = torch.cat(values)
         
-        return {
+        result = {
             "predictions": predictions,
             "targets": targets,
             "concepts": concepts,
         }
+        
+        if all_ortho_losses:
+            result["orthogonality_loss"] = torch.stack(all_ortho_losses).mean()
+        
+        return result
     
     def forward_cached(
         self,
@@ -205,72 +237,74 @@ class DermaGraph(nn.Module):
         metadata: torch.Tensor,
         positions: torch.Tensor,
         edge_index: torch.Tensor,
+        concept_interventions: Optional[Dict[str, torch.Tensor]] = None,
+        return_orthogonality_loss: bool = False,
     ) -> Dict[str, torch.Tensor]:
         """
         Forward pass using pre-computed backbone features.
         
-        This is 10-20x faster than forward() since it skips the backbone.
-        
-        Args:
-            features: (N, embed_dim) pre-computed backbone features
-            metadata: (N, D_meta) processed metadata features
-            positions: (N, 3) 3D TBP coordinates
-            edge_index: (2, E) graph edges
-            
-        Returns:
-            Same output structure as forward()
+        10-20x faster than forward() since it skips the backbone.
         """
-        # Use pre-computed features directly (skip backbone!)
+        # Use pre-computed features directly
         visual_features = features
         
-        # Project metadata (same as in forward())
-        meta_features = self.metadata_proj(metadata)  # (N, hidden_dim)
-        
-        # Graph encoding
-        node_embeddings, deviation = self.graph_encoder(
+        # Graph encoding with full outputs
+        graph_outputs = self.graph_encoder(
             visual_features,
-            meta_features,  # Use projected metadata
+            metadata,
             positions,
             edge_index,
+            return_full_outputs=True,
         )
         
-        # Prediction head
-        if self.use_concept_bottleneck:
-            predictions, concepts = self.concept_head(node_embeddings, deviation)
-        else:
-            combined = torch.cat([node_embeddings, deviation], dim=-1)
-            predictions = self.simple_head(combined)
-            concepts = {}
+        node_embeddings = graph_outputs["node_embeddings"]
+        deviation = graph_outputs["deviation"]
+        patient_embedding = graph_outputs.get("patient_embedding_raw")
         
-        return {
+        # Pure concept bottleneck prediction with patient conditioning
+        if return_orthogonality_loss:
+            predictions, concepts, ortho_loss = self.concept_head(
+                node_embeddings, deviation, concept_interventions,
+                patient_embedding=patient_embedding,
+                return_orthogonality_loss=True,
+            )
+        else:
+            predictions, concepts = self.concept_head(
+                node_embeddings, deviation, concept_interventions,
+                patient_embedding=patient_embedding,
+            )
+            ortho_loss = None
+        
+        result = {
             "predictions": predictions,
             "concepts": concepts,
             "embeddings": node_embeddings,
             "deviation": deviation,
+            "patient_embedding": graph_outputs.get("patient_embedding"),
+            "node_importance": graph_outputs.get("node_importance"),
         }
+        
+        if ortho_loss is not None:
+            result["orthogonality_loss"] = ortho_loss
+        
+        return result
     
     def forward_batch_cached(
         self,
         batch: Dict[str, Any],
         device: torch.device,
+        return_orthogonality_loss: bool = False,
     ) -> Dict[str, torch.Tensor]:
         """
         Forward pass for batched data using pre-computed features.
         
-        This is 10-20x faster than forward_batch().
-        
-        Args:
-            batch: Dictionary from cached_collate_fn (contains "features" instead of "images")
-            device: Target device
-            
-        Returns:
-            Aggregated outputs for all patients
+        10-20x faster than forward_batch().
         """
         all_predictions = []
         all_targets = []
-        all_concepts = {name: [] for name in ConceptBottleneck.CONCEPT_NAMES}
+        all_concepts = {name: [] for name in PureConceptBottleneck.CONCEPT_NAMES}
+        all_ortho_losses = []
         
-        # Process each patient
         for i in range(len(batch["features"])):
             features = batch["features"][i].to(device)
             metadata = batch["metadata"][i].to(device)
@@ -278,17 +312,20 @@ class DermaGraph(nn.Module):
             edge_index = batch["edge_index"][i].to(device)
             targets = batch["targets"][i].to(device)
             
-            # Forward pass with cached features
-            outputs = self.forward_cached(features, metadata, positions, edge_index)
+            outputs = self.forward_cached(
+                features, metadata, positions, edge_index,
+                return_orthogonality_loss=return_orthogonality_loss,
+            )
             
             all_predictions.append(outputs["predictions"])
             all_targets.append(targets)
             
-            # Collect concepts
             for name, value in outputs["concepts"].items():
                 all_concepts[name].append(value)
+            
+            if return_orthogonality_loss and "orthogonality_loss" in outputs:
+                all_ortho_losses.append(outputs["orthogonality_loss"])
         
-        # Concatenate all results
         predictions = torch.cat(all_predictions)
         targets = torch.cat(all_targets)
         
@@ -297,15 +334,90 @@ class DermaGraph(nn.Module):
             if values:
                 concepts[name] = torch.cat(values)
         
-        return {
+        result = {
             "predictions": predictions,
             "targets": targets,
             "concepts": concepts,
         }
+        
+        if all_ortho_losses:
+            result["orthogonality_loss"] = torch.stack(all_ortho_losses).mean()
+        
+        return result
     
-    def set_mode(self, use_concept_bottleneck: bool):
-        """Switch between concept bottleneck and simple head."""
-        self.use_concept_bottleneck = use_concept_bottleneck
+    def forward_with_uncertainty(
+        self,
+        features: torch.Tensor,
+        metadata: torch.Tensor,
+        positions: torch.Tensor,
+        edge_index: torch.Tensor,
+        n_samples: int = 10,
+    ) -> Dict[str, torch.Tensor]:
+        """
+        Forward pass with MC-Dropout uncertainty estimation.
+        
+        Args:
+            features: Pre-computed backbone features
+            metadata: Metadata features
+            positions: 3D positions
+            edge_index: Graph edges
+            n_samples: Number of stochastic forward passes
+            
+        Returns:
+            Dictionary with mean, std of predictions and uncertainty
+        """
+        return self.graph_encoder.forward_with_uncertainty(
+            features, metadata, positions, edge_index, n_samples
+        )
+    
+    def intervene_concepts(
+        self,
+        features: torch.Tensor,
+        metadata: torch.Tensor,
+        positions: torch.Tensor,
+        edge_index: torch.Tensor,
+        interventions: Dict[str, float],
+    ) -> Dict[str, torch.Tensor]:
+        """
+        Perform concept intervention for counterfactual reasoning.
+        
+        Allows clinicians to override concept values and see
+        how predictions change.
+        
+        Args:
+            features: Pre-computed backbone features
+            metadata: Metadata features
+            positions: 3D positions
+            edge_index: Graph edges
+            interventions: Dict mapping concept names to override values (0-1)
+            
+        Returns:
+            Intervened predictions and concepts
+        """
+        batch_size = features.size(0)
+        device = features.device
+        
+        # Convert scalar interventions to tensors
+        concept_interventions = {}
+        for name, value in interventions.items():
+            concept_interventions[name] = torch.full(
+                (batch_size, 1), value, device=device
+            )
+        
+        return self.forward_cached(
+            features, metadata, positions, edge_index, concept_interventions
+        )
+    
+    def get_explanation(
+        self,
+        features: torch.Tensor,
+        metadata: torch.Tensor,
+        positions: torch.Tensor,
+        edge_index: torch.Tensor,
+    ) -> List[str]:
+        """Get human-readable explanations for predictions."""
+        outputs = self.forward_cached(features, metadata, positions, edge_index)
+        return self.concept_head.get_explanation(outputs["concepts"])
     
     def freeze_backbone(self):
         """Freeze visual backbone for transfer learning."""
@@ -323,9 +435,9 @@ class DermaGraph(nn.Module):
     
     def print_model_summary(self):
         """Print model summary with parameter counts."""
-        print("=" * 50)
+        print("=" * 60)
         print("DermaGraph Model Summary")
-        print("=" * 50)
+        print("=" * 60)
         
         backbone_params = sum(p.numel() for p in self.backbone.parameters())
         backbone_trainable = sum(p.numel() for p in self.backbone.parameters() if p.requires_grad)
@@ -339,13 +451,6 @@ class DermaGraph(nn.Module):
         print(f"Graph Encoder: {graph_params:,}")
         print(f"Concept Head: {concept_params:,}")
         print(f"Total Trainable: {total:,}")
-        print("=" * 50)
-
-
-class DermaGraphLightning:
-    """
-    PyTorch Lightning wrapper for DermaGraph (placeholder).
-    
-    For full training pipeline, see training/trainer.py
-    """
-    pass
+        print(f"Edge Dropout: {self.config.graph.edge_dropout}")
+        print(f"Patient Conditioning: {self.concept_head.use_patient_context}")
+        print("=" * 60)

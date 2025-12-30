@@ -2,11 +2,39 @@
 DermaGraph Inference Module
 ===========================
 
-Contains inference utilities including:
-- TTA (Test Time Augmentation)
-- Ensemble inference
+Research-grade inference tools:
+- Test-Time Augmentation (TTA)
+- MC-Dropout uncertainty estimation
+- Confidence calibration
+- Domain adaptation for site bias
 """
 
-from dermagraph.inference.tta import TTAWrapper, TTAPredictor
+from dermagraph.inference.tta import (
+    TTATransforms,
+    TTAPredictor,
+    ConfidenceCalibrator,
+    ensemble_tta_predictions,
+)
+from dermagraph.inference.domain_adaptation import (
+    GradientReversalLayer,
+    DomainDiscriminator,
+    DomainConditionalBatchNorm,
+    DomainAdaptationHead,
+    SiteAwareSampler,
+    compute_dann_alpha,
+)
 
-__all__ = ["TTAWrapper", "TTAPredictor"]
+__all__ = [
+    # TTA
+    "TTATransforms",
+    "TTAPredictor",
+    "ConfidenceCalibrator",
+    "ensemble_tta_predictions",
+    # Domain Adaptation
+    "GradientReversalLayer",
+    "DomainDiscriminator",
+    "DomainConditionalBatchNorm",
+    "DomainAdaptationHead",
+    "SiteAwareSampler",
+    "compute_dann_alpha",
+]
